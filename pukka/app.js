@@ -206,17 +206,10 @@ function lerTema() {
 
 let temaAtual = lerTema();
 
-function carregarDados() {
+function normalizarDados(lido) {
     const base = dadosVazios();
-    let lido;
 
-    try {
-        lido = JSON.parse(localStorage.getItem(CHAVE) || "{}");
-    } catch (erro) {
-        return base;
-    }
-
-    if (!lido || typeof lido !== "object") {
+    if (!lido || typeof lido !== "object" || Array.isArray(lido)) {
         return base;
     }
 
@@ -229,8 +222,24 @@ function carregarDados() {
     return base;
 }
 
+function carregarDados() {
+    let lido;
+
+    try {
+        lido = JSON.parse(localStorage.getItem(CHAVE) || "{}");
+    } catch (erro) {
+        return dadosVazios();
+    }
+
+    return normalizarDados(lido);
+}
+
 function guardarDados() {
     localStorage.setItem(CHAVE, JSON.stringify(dados));
+
+    if (typeof agendarEnvioNuvem === "function") {
+        agendarEnvioNuvem();
+    }
 }
 
 function proximoId(lista) {
@@ -541,9 +550,27 @@ async function apagarTudo() {
     try {
         localStorage.removeItem(CHAVE);
         localStorage.removeItem(CHAVE_PIN);
+        localStorage.removeItem(CHAVE_NUVEM);
     } catch (erro) {
         // ignorar
     }
+
+    // Terminar a sessao da nuvem para nao voltar a enviar dados depois do reset.
+    try {
+        if (nuvem.cliente) {
+            nuvem.cliente.auth.signOut().catch(() => {});
+        }
+    } catch (erro) {
+        // ignorar
+    }
+
+    nuvem.utilizador = null;
+    nuvem.auto = false;
+    nuvem.conflito = false;
+    nuvem.ultima = null;
+    nuvem.email = "";
+    nuvem.erro = null;
+    nuvem.aviso = null;
 
     dados = dadosVazios();
     pinGuardado = null;
@@ -848,6 +875,7 @@ function vistaInicio() {
 
     app.appendChild(menu);
     app.appendChild(cartaoBackup());
+    app.appendChild(cartaoNuvem());
 }
 
 function cartaoBackup() {
@@ -1525,6 +1553,558 @@ function importarFicheiro(evento) {
 }
 
 // ---------------------------------------------------------------------------
+// Nuvem (Supabase) - prototipo
+// ---------------------------------------------------------------------------
+
+const CHAVE_NUVEM = "pukka-nuvem";
+const SUPABASE_CDN = "https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.js";
+
+let nuvem = {
+    cliente: null,
+    biblioteca: null,
+    utilizador: null,
+    email: lerNuvemGuardada().email || "",
+    auto: lerNuvemGuardada().auto === true,
+    ultima: lerNuvemGuardada().ultima || null,
+    ocupado: false,
+    erro: null,
+    aviso: null,
+    conflito: false,
+};
+
+function lerNuvemGuardada() {
+    try {
+        const lido = JSON.parse(localStorage.getItem(CHAVE_NUVEM) || "{}");
+        return lido && typeof lido === "object" ? lido : {};
+    } catch (erro) {
+        return {};
+    }
+}
+
+function guardarNuvemGuardada() {
+    try {
+        localStorage.setItem(CHAVE_NUVEM, JSON.stringify({
+            email: nuvem.email,
+            auto: nuvem.auto,
+            ultima: nuvem.ultima,
+        }));
+    } catch (erro) {
+        // ignorar
+    }
+}
+
+function nuvemConfig() {
+    const cfg = window.PUKKA_NUVEM_CONFIG;
+
+    if (!cfg || typeof cfg.url !== "string" || typeof cfg.anonKey !== "string") {
+        return null;
+    }
+
+    const url = cfg.url.trim().replace(/\/+$/, "");
+    const anonKey = cfg.anonKey.trim();
+
+    if (!/^https?:\/\/\S+$/i.test(url) || anonKey.length < 20) {
+        return null;
+    }
+
+    return { url, anonKey };
+}
+
+function nuvemLigada() {
+    return !!(nuvem.cliente && nuvem.utilizador);
+}
+
+function totalDeDados(lido) {
+    const normalizado = normalizarDados(lido);
+    return Object.keys(normalizado).reduce((soma, chave) => soma + normalizado[chave].length, 0);
+}
+
+function formatarDataNuvem(iso) {
+    try {
+        const data = new Date(iso);
+        if (isNaN(data.getTime())) return "";
+        return data.toLocaleString("pt-PT", {
+            day: "2-digit",
+            month: "2-digit",
+            year: "numeric",
+            hour: "2-digit",
+            minute: "2-digit",
+        });
+    } catch (erro) {
+        return "";
+    }
+}
+
+function traduzirErroNuvem(texto) {
+    const t = String(texto || "").toLowerCase();
+
+    if (t.includes("invalid login credentials")) return "Email ou senha incorretos.";
+    if (t.includes("user already registered")) return "Este email já tem conta. Use Entrar.";
+    if (t.includes("email not confirmed")) return "Confirme o email antes de entrar.";
+    if (t.includes("password should be at least")) return "A senha é demasiado curta.";
+    if (t.includes("failed to fetch") || t.includes("networkerror")) return "Sem ligação à nuvem.";
+    if (t.includes("relation") && t.includes("does not exist")) {
+        return "Falta a tabela pukka_dados. Execute o supabase-schema.sql.";
+    }
+    if (t.includes("row-level security") || t.includes("rls")) {
+        return "As permissões do Supabase bloquearam o pedido. Reveja as políticas RLS.";
+    }
+
+    return texto || "Erro na nuvem.";
+}
+
+function carregarBibliotecaNuvem() {
+    if (window.supabase && typeof window.supabase.createClient === "function") {
+        return Promise.resolve(window.supabase);
+    }
+
+    if (nuvem.biblioteca) {
+        return nuvem.biblioteca;
+    }
+
+    nuvem.biblioteca = new Promise((resolver, rejeitar) => {
+        const script = document.createElement("script");
+        script.src = SUPABASE_CDN;
+        script.async = true;
+        script.onload = () => {
+            if (window.supabase && typeof window.supabase.createClient === "function") {
+                resolver(window.supabase);
+            } else {
+                rejeitar(new Error("A biblioteca do Supabase não carregou."));
+            }
+        };
+        script.onerror = () => rejeitar(new Error("Sem internet para carregar o Supabase."));
+        document.head.appendChild(script);
+    });
+
+    return nuvem.biblioteca;
+}
+
+async function iniciarClienteNuvem() {
+    if (nuvem.cliente) {
+        return nuvem.cliente;
+    }
+
+    const cfg = nuvemConfig();
+    if (!cfg) {
+        throw new Error("A nuvem ainda não está configurada. Preencha o config.js.");
+    }
+
+    const biblioteca = await carregarBibliotecaNuvem();
+
+    nuvem.cliente = biblioteca.createClient(cfg.url, cfg.anonKey, {
+        auth: {
+            persistSession: true,
+            autoRefreshToken: true,
+            detectSessionInUrl: true,
+        },
+    });
+
+    return nuvem.cliente;
+}
+
+async function empurrarDados() {
+    const carimbo = new Date().toISOString();
+
+    const resposta = await nuvem.cliente
+        .from("pukka_dados")
+        .upsert({
+            user_id: nuvem.utilizador.id,
+            dados,
+            atualizado_em: carimbo,
+        }, { onConflict: "user_id" });
+
+    if (resposta.error) {
+        throw new Error(traduzirErroNuvem(resposta.error.message));
+    }
+
+    nuvem.ultima = carimbo;
+    nuvem.conflito = false;
+    guardarNuvemGuardada();
+
+    return carimbo;
+}
+
+function aplicarDadosNuvem(lido, carimbo) {
+    dados = normalizarDados(lido);
+    localStorage.setItem(CHAVE, JSON.stringify(dados));
+
+    nuvem.conflito = false;
+    nuvem.ultima = carimbo || new Date().toISOString();
+    guardarNuvemGuardada();
+}
+
+async function nuvemDepoisDeEntrar() {
+    const resposta = await nuvem.cliente
+        .from("pukka_dados")
+        .select("dados, atualizado_em")
+        .eq("user_id", nuvem.utilizador.id)
+        .maybeSingle();
+
+    if (resposta.error) {
+        throw new Error(traduzirErroNuvem(resposta.error.message));
+    }
+
+    const linha = resposta.data;
+    const locais = totalRegistos();
+    const naNuvem = linha ? totalDeDados(linha.dados) : 0;
+
+    if (!linha || naNuvem === 0) {
+        nuvem.auto = true;
+        guardarNuvemGuardada();
+
+        if (locais > 0) {
+            await empurrarDados();
+            nuvem.aviso = "Conta ligada. Dados deste dispositivo enviados para a nuvem.";
+        } else {
+            nuvem.aviso = "Conta ligada. Ainda não há dados guardados na nuvem.";
+        }
+        return;
+    }
+
+    if (locais === 0) {
+        aplicarDadosNuvem(linha.dados, linha.atualizado_em);
+        nuvem.auto = true;
+        guardarNuvemGuardada();
+        nuvem.aviso = "Conta ligada. Dados descarregados da nuvem.";
+        return;
+    }
+
+    nuvem.conflito = true;
+    nuvem.auto = false;
+    guardarNuvemGuardada();
+    nuvem.aviso = "A nuvem e este dispositivo têm dados. Escolha o que manter.";
+}
+
+async function nuvemEntrar(emailValor, senhaValor, criar) {
+    if (nuvem.ocupado) {
+        return;
+    }
+
+    nuvem.ocupado = true;
+    nuvem.erro = null;
+    nuvem.aviso = null;
+    render();
+
+    try {
+        const credenciais = {
+            email: String(emailValor || "").trim(),
+            password: String(senhaValor || ""),
+        };
+
+        if (!credenciais.email.includes("@") || credenciais.password.length < 6) {
+            throw new Error("Indique um email válido e uma senha com pelo menos 6 caracteres.");
+        }
+
+        nuvem.email = credenciais.email;
+        guardarNuvemGuardada();
+
+        const cliente = await iniciarClienteNuvem();
+        const resposta = criar
+            ? await cliente.auth.signUp(credenciais)
+            : await cliente.auth.signInWithPassword(credenciais);
+
+        if (resposta.error) {
+            throw new Error(traduzirErroNuvem(resposta.error.message));
+        }
+
+        const sessao = resposta.data && resposta.data.session;
+
+        if (!sessao) {
+            nuvem.aviso = "Conta criada. Confirme o email e depois volte a entrar.";
+            return;
+        }
+
+        nuvem.utilizador = sessao.user || (resposta.data && resposta.data.user);
+        nuvem.email = credenciais.email;
+        guardarNuvemGuardada();
+
+        await nuvemDepoisDeEntrar();
+    } catch (erro) {
+        nuvem.erro = erro && erro.message ? erro.message : "Não foi possível ligar à nuvem.";
+    } finally {
+        nuvem.ocupado = false;
+        render();
+    }
+}
+
+async function nuvemEnviar(comAviso) {
+    if (!nuvemLigada() || nuvem.ocupado) {
+        return;
+    }
+
+    const mostrar = comAviso !== false;
+
+    nuvem.ocupado = true;
+    nuvem.erro = null;
+
+    if (mostrar) {
+        nuvem.aviso = "A enviar para a nuvem...";
+        render();
+    }
+
+    try {
+        await empurrarDados();
+        nuvem.auto = true;
+        guardarNuvemGuardada();
+
+        if (mostrar) {
+            nuvem.aviso = "Dados enviados para a nuvem.";
+        }
+    } catch (erro) {
+        if (mostrar) {
+            nuvem.erro = erro.message;
+            nuvem.aviso = null;
+        }
+    } finally {
+        nuvem.ocupado = false;
+        if (mostrar) {
+            render();
+        }
+    }
+}
+
+async function nuvemEnviarSilencioso() {
+    if (!nuvemLigada() || !nuvem.auto || nuvem.conflito || nuvem.ocupado) {
+        return;
+    }
+
+    try {
+        await empurrarDados();
+    } catch (erro) {
+        // sem rede: tenta outra vez na proxima alteracao
+    }
+}
+
+let temporizadorNuvem = null;
+
+function agendarEnvioNuvem() {
+    if (!nuvemLigada() || !nuvem.auto || nuvem.conflito) {
+        return;
+    }
+
+    clearTimeout(temporizadorNuvem);
+    temporizadorNuvem = setTimeout(nuvemEnviarSilencioso, 1500);
+}
+
+async function nuvemDescarregar() {
+    if (!nuvemLigada() || nuvem.ocupado) {
+        return;
+    }
+
+    nuvem.ocupado = true;
+    nuvem.erro = null;
+    render();
+
+    try {
+        const resposta = await nuvem.cliente
+            .from("pukka_dados")
+            .select("dados, atualizado_em")
+            .eq("user_id", nuvem.utilizador.id)
+            .maybeSingle();
+
+        if (resposta.error) {
+            throw new Error(traduzirErroNuvem(resposta.error.message));
+        }
+
+        if (!resposta.data) {
+            throw new Error("A nuvem ainda não tem dados guardados.");
+        }
+
+        if (!window.confirm("Substituir os dados deste dispositivo pelos da nuvem?")) {
+            return;
+        }
+
+        aplicarDadosNuvem(resposta.data.dados, resposta.data.atualizado_em);
+        nuvem.auto = true;
+        guardarNuvemGuardada();
+        nuvem.aviso = "Dados descarregados da nuvem.";
+    } catch (erro) {
+        nuvem.erro = erro.message;
+    } finally {
+        nuvem.ocupado = false;
+        render();
+    }
+}
+
+async function nuvemSair() {
+    if (nuvem.ocupado) {
+        return;
+    }
+
+    if (!window.confirm("Terminar a sessão na nuvem? Os dados locais ficam neste dispositivo.")) {
+        return;
+    }
+
+    nuvem.ocupado = true;
+    render();
+
+    try {
+        if (nuvem.cliente) {
+            await nuvem.cliente.auth.signOut();
+        }
+    } catch (erro) {
+        // sair localmente mesmo assim
+    }
+
+    nuvem.utilizador = null;
+    nuvem.auto = false;
+    nuvem.conflito = false;
+    nuvem.erro = null;
+    nuvem.aviso = "Sessão terminada. Os dados locais continuam neste dispositivo.";
+    guardarNuvemGuardada();
+    nuvem.ocupado = false;
+    render();
+}
+
+async function nuvemRestaurarSessao() {
+    const guardado = lerNuvemGuardada();
+
+    if (!nuvemConfig() || !guardado.email) {
+        return;
+    }
+
+    try {
+        const cliente = await iniciarClienteNuvem();
+        const resposta = await cliente.auth.getSession();
+        const sessao = resposta.data && resposta.data.session;
+
+        if (!sessao || !sessao.user) {
+            return;
+        }
+
+        nuvem.utilizador = sessao.user;
+        nuvem.email = sessao.user.email || guardado.email;
+        nuvem.auto = guardado.auto === true;
+        guardarNuvemGuardada();
+
+        if (!estado.bloqueado && estado.vista === "inicio") {
+            render();
+        }
+    } catch (erro) {
+        // sem internet ou biblioteca indisponivel: segue offline
+    }
+}
+
+function cartaoNuvem() {
+    const c = cartao("Nuvem · Supabase");
+
+    if (!nuvemConfig()) {
+        c.appendChild(el("p", "nuvem-nota",
+            "Protótipo pronto, mas ainda sem credenciais. Crie um projeto no Supabase, " +
+            "execute o supabase-schema.sql e preencha o config.js com o URL e a chave anon."));
+        c.appendChild(el("p", "nuvem-nota fraco",
+            "Até lá, tudo continua local e o PIN funciona como antes."));
+        return c;
+    }
+
+    if (nuvem.aviso) {
+        c.appendChild(el("div", "aviso ok nuvem-aviso", nuvem.aviso));
+    }
+
+    if (nuvem.erro) {
+        c.appendChild(el("div", "aviso erro nuvem-aviso", nuvem.erro));
+    }
+
+    if (!nuvemLigada()) {
+        c.appendChild(el("p", "nuvem-nota",
+            "Entre para guardar uma cópia na nuvem e sincronizar entre dispositivos. " +
+            "A senha da nuvem é diferente do PIN local."));
+
+        const email = el("input");
+        email.id = "nuvem-email";
+        email.type = "email";
+        email.autocomplete = "email";
+        email.placeholder = "voce@exemplo.com";
+        email.value = nuvem.email || "";
+
+        const senha = el("input");
+        senha.id = "nuvem-senha";
+        senha.type = "password";
+        senha.autocomplete = "current-password";
+        senha.placeholder = "mínimo 6 caracteres";
+
+        c.appendChild(comRotulo("Email", email));
+        c.appendChild(email);
+        c.appendChild(comRotulo("Senha", senha));
+        c.appendChild(senha);
+
+        if (nuvem.ocupado) {
+            c.appendChild(el("p", "nuvem-estado", "A ligar à nuvem..."));
+        }
+
+        const form = el("form");
+        form.id = "form-nuvem";
+
+        const linha = el("div", "linha-botoes");
+        linha.appendChild(botaoSubmeter(nuvem.ocupado ? "A entrar..." : "Entrar", null, "nuvem-entrar"));
+
+        const criar = el("button", "secundario", "Criar conta");
+        criar.type = "button";
+        criar.dataset.acao = "nuvem-criar";
+        criar.addEventListener("click", () => nuvemEntrar(email.value, senha.value, true));
+        linha.appendChild(criar);
+
+        form.appendChild(linha);
+        form.addEventListener("submit", (evento) => {
+            evento.preventDefault();
+            nuvemEntrar(email.value, senha.value, false);
+        });
+        c.appendChild(form);
+
+        c.appendChild(el("p", "nuvem-nota fraco",
+            "A chave anon do Supabase é pública; cada conta só acede aos próprios dados."));
+
+        return c;
+    }
+
+    c.appendChild(el("p", "nuvem-email", "Ligado como " + nuvem.email));
+
+    let estadoTexto = nuvem.auto
+        ? "Sincronização automática ligada."
+        : "Sincronização automática desligada.";
+
+    if (nuvem.conflito) {
+        estadoTexto = "A nuvem e este dispositivo têm dados diferentes. Escolha o que manter.";
+    }
+
+    c.appendChild(el("p", "nuvem-estado", estadoTexto));
+
+    if (nuvem.ultima) {
+        c.appendChild(el("p", "nuvem-nota",
+            "Última sincronização: " + formatarDataNuvem(nuvem.ultima)));
+    }
+
+    if (nuvem.ocupado) {
+        c.appendChild(el("p", "nuvem-estado", "A processar..."));
+    }
+
+    const linha = el("div", "linha-botoes");
+    linha.appendChild(botao(
+        nuvem.conflito ? "Manter este dispositivo" : "Enviar",
+        "secundario",
+        () => nuvemEnviar(true),
+        { acao: "nuvem-enviar" }
+    ));
+    linha.appendChild(botao(
+        nuvem.conflito ? "Usar a nuvem" : "Descarregar",
+        "secundario",
+        nuvemDescarregar,
+        { acao: "nuvem-descarregar" }
+    ));
+    c.appendChild(linha);
+
+    const linhaSair = el("div", "linha-botoes");
+    linhaSair.appendChild(botao("Sair da conta", "perigo", nuvemSair, { acao: "nuvem-sair" }));
+    c.appendChild(linhaSair);
+
+    c.appendChild(el("p", "nuvem-nota fraco",
+        "A sincronização envia o bloco completo de dados. O PIN local nunca é enviado."));
+
+    return c;
+}
+
+// ---------------------------------------------------------------------------
 // Fundo matrix
 // ---------------------------------------------------------------------------
 
@@ -1775,6 +2355,9 @@ document.addEventListener("click", criarOnda);
 
 botaoVoltar.addEventListener("click", voltar);
 render();
+
+// Restaura a sessao da nuvem (se ja houve login neste dispositivo).
+nuvemRestaurarSessao();
 
 if ("serviceWorker" in navigator) {
     navigator.serviceWorker.register("./sw.js").catch(() => {});

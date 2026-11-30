@@ -376,7 +376,7 @@ input {
     color: var(--texto);
     caret-color: var(--principal);
 }
-input::placeholder { color: #6d5555; }
+input::placeholder { color: var(--fraco); opacity: .8; }
 input:focus {
     outline: 1px solid rgba(var(--principal-rgb), .75);
     box-shadow: 0 0 14px rgba(var(--principal-rgb), .22);
@@ -603,4 +603,40 @@ input:focus {
     font-size: 11px;
     line-height: 1.65;
     margin: 10px 0 12px;
+}
+
+/* --- nuvem (Supabase) --- */
+.nuvem-nota {
+    font-size: 11px;
+    line-height: 1.65;
+    color: var(--fraco);
+    margin: 0 0 10px;
+}
+
+.nuvem-nota.fraco {
+    opacity: .85;
+    margin-top: 8px;
+}
+
+.nuvem-email {
+    font-size: 13px;
+    color: var(--principal);
+    margin: 0 0 4px;
+    word-break: break-all;
+    text-shadow: 0 0 10px rgba(var(--principal-rgb), .30);
+}
+
+.nuvem-estado {
+    font-size: 11px;
+    line-height: 1.55;
+    color: var(--texto);
+    margin: 0 0 10px;
+}
+
+.nuvem-aviso {
+    margin: 0 0 10px;
+}
+
+.cartao .linha-botoes + .linha-botoes {
+    margin-top: 8px;
 }

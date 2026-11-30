@@ -1,11 +1,12 @@
 // Service worker do PUKKA.
 // Guarda o esqueleto da app para abrir mesmo sem internet.
 
-const CACHE = "pukka-v2";
+const CACHE = "pukka-v3";
 
 const ESSENCIAIS = [
     "./",
     "./index.html",
+    "./config.js",
     "./style.css",
     "./app.js",
     "./manifest.webmanifest",
@@ -60,6 +61,20 @@ self.addEventListener("fetch", (evento) => {
                     return resposta;
                 })
                 .catch(() => caches.match("./index.html"))
+        );
+        return;
+    }
+
+    if (caminho.endsWith("/config.js")) {
+        // Configuracao sempre fresca quando ha rede; cache como recurso offline.
+        evento.respondWith(
+            fetch(pedido)
+                .then((resposta) => {
+                    const copia = resposta.clone();
+                    caches.open(CACHE).then((cache) => cache.put(pedido, copia));
+                    return resposta;
+                })
+                .catch(() => caches.match(pedido))
         );
         return;
     }
