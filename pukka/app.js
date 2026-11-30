@@ -3,6 +3,8 @@
 
 const CHAVE = "pukka-v1";
 const CHAVE_MATRIZ = "pukka-matriz";
+const CHAVE_PIN = "pukka-pin";
+const CHAVE_TEMA = "pukka-tema";
 
 // ---------------------------------------------------------------------------
 // Definicao das areas (mesmos campos do programa de terminal)
@@ -163,6 +165,7 @@ function dadosVazios() {
 }
 
 let dados = carregarDados();
+let pinGuardado = lerPinGuardado();
 let estado = {
     vista: "inicio",
     grupo: null,
@@ -172,7 +175,36 @@ let estado = {
     aviso: null,
     resultadoJogo: null,
     senhasVisiveis: {},
+    bloqueado: true,
+    ecraPin: "entrada",
+    pinErro: null,
+    pinTentativas: 0,
+    pinBloqueioAte: 0,
+    contasDesbloqueadas: false,
+    destinoContas: null,
 };
+
+function lerPinGuardado() {
+    try {
+        const lido = JSON.parse(localStorage.getItem(CHAVE_PIN) || "null");
+        if (lido && lido.salt && lido.hash) {
+            return lido;
+        }
+    } catch (erro) {
+        return null;
+    }
+    return null;
+}
+
+function lerTema() {
+    try {
+        return localStorage.getItem(CHAVE_TEMA) === "vermelho" ? "vermelho" : "verde";
+    } catch (erro) {
+        return "verde";
+    }
+}
+
+let temaAtual = lerTema();
 
 function carregarDados() {
     const base = dadosVazios();
@@ -276,6 +308,418 @@ function limparAviso() {
 }
 
 // ---------------------------------------------------------------------------
+// Tema (verde / vermelho)
+// ---------------------------------------------------------------------------
+
+const botaoTema = document.getElementById("botao-tema");
+
+function aplicarTema(tema) {
+    temaAtual = tema === "vermelho" ? "vermelho" : "verde";
+
+    document.documentElement.classList.toggle("tema-vermelho", temaAtual === "vermelho");
+
+    try {
+        localStorage.setItem(CHAVE_TEMA, temaAtual);
+    } catch (erro) {
+        // ignorar
+    }
+
+    if (botaoTema) {
+        botaoTema.textContent = temaAtual === "vermelho" ? "VERMELHO" : "VERDE";
+        botaoTema.setAttribute("aria-label", "Tema " + temaAtual + ". Toque para mudar a cor.");
+        botaoTema.title = "Mudar a cor da página";
+    }
+
+    const meta = document.getElementById("meta-tema");
+    if (meta) {
+        meta.setAttribute("content", temaAtual === "vermelho" ? "#050506" : "#040805");
+    }
+}
+
+function alternarTema() {
+    aplicarTema(temaAtual === "vermelho" ? "verde" : "vermelho");
+}
+
+if (botaoTema) {
+    botaoTema.addEventListener("click", alternarTema);
+}
+
+aplicarTema(temaAtual);
+
+// ---------------------------------------------------------------------------
+// PIN (entrada e proteccao da seccao Contas)
+// ---------------------------------------------------------------------------
+
+function gerarSal() {
+    const motor = window.crypto || (typeof crypto !== "undefined" ? crypto : null);
+
+    try {
+        if (motor && motor.getRandomValues) {
+            const bytes = new Uint8Array(12);
+            motor.getRandomValues(bytes);
+            return Array.from(bytes).map((b) => b.toString(16).padStart(2, "0")).join("");
+        }
+    } catch (erro) {
+        // cai no fallback
+    }
+
+    return "s" + Math.random().toString(16).slice(2) + Date.now().toString(16);
+}
+
+async function hashPin(pin, sal) {
+    const texto = sal + ":" + pin;
+    const motor = window.crypto || (typeof crypto !== "undefined" ? crypto : null);
+
+    if (motor && motor.subtle && typeof TextEncoder !== "undefined") {
+        try {
+            const dadosPin = new TextEncoder().encode(texto);
+            const resumo = await motor.subtle.digest("SHA-256", dadosPin);
+            return Array.from(new Uint8Array(resumo))
+                .map((b) => b.toString(16).padStart(2, "0"))
+                .join("");
+        } catch (erro) {
+            // cai no fallback
+        }
+    }
+
+    let h = 5381;
+    for (let i = 0; i < texto.length; i++) {
+        h = ((h * 33) ^ texto.charCodeAt(i)) >>> 0;
+    }
+    return "f" + h.toString(16);
+}
+
+function campoPin(id, placeholder) {
+    const input = el("input", "campo-pin");
+    input.id = id;
+    input.type = "password";
+    input.setAttribute("inputmode", "numeric");
+    input.setAttribute("autocomplete", "off");
+    input.setAttribute("maxlength", "8");
+    input.placeholder = placeholder;
+    return input;
+}
+
+function comRotulo(texto, input) {
+    const label = el("label", null, texto);
+    label.setAttribute("for", input.id);
+    return label;
+}
+
+function botaoSubmeter(texto, classe, acao) {
+    const b = el("button", classe, texto);
+    b.type = "submit";
+    if (acao) {
+        b.dataset.acao = acao;
+    }
+    return b;
+}
+
+function entrarNoApp() {
+    estado.bloqueado = false;
+    estado.ecraPin = "entrada";
+    estado.pinErro = null;
+    estado.pinTentativas = 0;
+    estado.vista = "inicio";
+    estado.grupo = null;
+    estado.area = null;
+    render();
+}
+
+function desbloquearContas() {
+    estado.contasDesbloqueadas = true;
+    estado.pinErro = null;
+    estado.pinTentativas = 0;
+
+    const modo = (estado.destinoContas && estado.destinoContas.modo) || estado.modo || "ver";
+    estado.destinoContas = null;
+
+    irPara("areas", { grupo: "contas", modo, area: null, edicao: null });
+}
+
+async function tentarPin(valor, aoSucesso) {
+    const agora = Date.now();
+
+    if (estado.pinBloqueioAte > agora) {
+        const segundos = Math.ceil((estado.pinBloqueioAte - agora) / 1000);
+        estado.pinErro = "Demasiadas tentativas. Aguarde " + segundos + " segundo(s).";
+        render();
+        return;
+    }
+
+    const pin = String(valor || "").trim();
+
+    if (!/^\d{4,8}$/.test(pin)) {
+        estado.pinErro = "O PIN tem de ter entre 4 e 8 dígitos.";
+        render();
+        return;
+    }
+
+    if (!pinGuardado) {
+        aoSucesso();
+        return;
+    }
+
+    const calculado = await hashPin(pin, pinGuardado.salt);
+
+    if (calculado === pinGuardado.hash) {
+        estado.pinTentativas = 0;
+        estado.pinBloqueioAte = 0;
+        estado.pinErro = null;
+        aoSucesso();
+        return;
+    }
+
+    estado.pinTentativas += 1;
+
+    if (estado.pinTentativas >= 5) {
+        estado.pinTentativas = 0;
+        estado.pinBloqueioAte = Date.now() + 30000;
+        estado.pinErro = "Demasiadas tentativas. Aguarde 30 segundos.";
+    } else {
+        estado.pinErro = "PIN errado. Tentativa " + estado.pinTentativas + " de 5.";
+    }
+
+    render();
+}
+
+async function criarPin(novo, confirmacao) {
+    const pin = String(novo || "").trim();
+    const conf = String(confirmacao || "").trim();
+
+    if (!/^\d{4,8}$/.test(pin)) {
+        estado.pinErro = "O PIN deve ter entre 4 e 8 dígitos (apenas números).";
+        render();
+        return;
+    }
+
+    if (pin !== conf) {
+        estado.pinErro = "Os dois PINs não coincidem.";
+        render();
+        return;
+    }
+
+    const sal = gerarSal();
+    const hash = await hashPin(pin, sal);
+
+    pinGuardado = { salt: sal, hash };
+
+    try {
+        localStorage.setItem(CHAVE_PIN, JSON.stringify(pinGuardado));
+    } catch (erro) {
+        estado.pinErro = "Não consegui guardar o PIN neste navegador.";
+        render();
+        return;
+    }
+
+    estado.bloqueado = false;
+    estado.ecraPin = "entrada";
+    estado.pinErro = null;
+    estado.pinTentativas = 0;
+    estado.vista = "inicio";
+    estado.aviso = {
+        texto: "PIN criado. Guarde-o bem: sem ele não é possível abrir o PUKKA.",
+        tipo: "ok",
+    };
+    render();
+}
+
+async function apagarTudo() {
+    const campo = document.getElementById("pin-reset");
+    const escrito = campo ? campo.value.trim().toUpperCase() : "";
+
+    if (escrito !== "APAGAR") {
+        estado.pinErro = "Escreva APAGAR (em maiúsculas) para confirmar.";
+        render();
+        return;
+    }
+
+    if (!window.confirm("Apagar TODOS os dados do PUKKA neste navegador? Esta ação não pode ser desfeita.")) {
+        return;
+    }
+
+    try {
+        localStorage.removeItem(CHAVE);
+        localStorage.removeItem(CHAVE_PIN);
+    } catch (erro) {
+        // ignorar
+    }
+
+    dados = dadosVazios();
+    pinGuardado = null;
+    estado = {
+        vista: "inicio",
+        grupo: null,
+        area: null,
+        modo: null,
+        edicao: null,
+        aviso: { texto: "Todos os dados foram apagados. Crie um novo PIN.", tipo: "ok" },
+        resultadoJogo: null,
+        senhasVisiveis: {},
+        bloqueado: true,
+        ecraPin: "entrada",
+        pinErro: null,
+        pinTentativas: 0,
+        pinBloqueioAte: 0,
+        contasDesbloqueadas: false,
+        destinoContas: null,
+    };
+    render();
+}
+
+function vistaPinEntrada() {
+    const c = cartao();
+    c.classList.add("ecra-pin");
+    c.appendChild(el("div", "pin-cadeado", "🔒"));
+
+    if (estado.ecraPin === "reset") {
+        c.appendChild(el("h2", null, "Esqueci o PIN"));
+
+        c.appendChild(el("p", "pin-aviso-forte",
+            "Sem o PIN não é possível recuperar os dados guardados neste navegador. " +
+            "Se continuar, todas as áreas (dinheiro, contas, agenda e jogos) serão apagadas."
+        ));
+
+        const campo = el("input");
+        campo.id = "pin-reset";
+        campo.type = "text";
+        campo.autocomplete = "off";
+        campo.placeholder = "Escreva APAGAR";
+        c.appendChild(comRotulo("Confirmação", campo));
+        c.appendChild(campo);
+
+        if (estado.pinErro) {
+            c.appendChild(el("p", "pin-tentativas", estado.pinErro));
+        }
+
+        const linha = el("div", "linha-botoes");
+        const apagar = el("button", "perigo", "Apagar tudo");
+        apagar.type = "button";
+        apagar.dataset.acao = "apagar-tudo";
+        apagar.addEventListener("click", apagarTudo);
+        linha.appendChild(apagar);
+
+        const voltarPin = botao("Voltar", "secundario", () => {
+            estado.ecraPin = "entrada";
+            estado.pinErro = null;
+            render();
+        }, { acao: "voltar-pin" });
+        linha.appendChild(voltarPin);
+
+        c.appendChild(linha);
+        app.appendChild(c);
+        return;
+    }
+
+    if (!pinGuardado) {
+        c.appendChild(el("h2", null, "Criar PIN de entrada"));
+
+        c.appendChild(el("p", "pin-nota destaque",
+            "Escolha um PIN de 4 a 8 dígitos. Ele será pedido sempre que abrir o PUKKA."
+        ));
+
+        const novo = campoPin("pin-novo", "4 a 8 dígitos");
+        const confirmar = campoPin("pin-confirmar", "repetir o PIN");
+
+        c.appendChild(comRotulo("Novo PIN", novo));
+        c.appendChild(novo);
+        c.appendChild(comRotulo("Confirmar PIN", confirmar));
+        c.appendChild(confirmar);
+
+        if (estado.pinErro) {
+            c.appendChild(el("p", "pin-tentativas", estado.pinErro));
+        }
+
+        const form = el("form");
+        form.id = "form-pin";
+        form.appendChild(botaoSubmeter("Criar PIN", null, "criar-pin"));
+        form.addEventListener("submit", (evento) => {
+            evento.preventDefault();
+            criarPin(novo.value, confirmar.value);
+        });
+        c.appendChild(form);
+
+        c.appendChild(el("p", "pin-nota",
+            "Guarde bem este PIN. Os dados ficam só neste navegador; se o esquecer, " +
+            "a única forma de voltar é apagar tudo e recomeçar."
+        ));
+
+        app.appendChild(c);
+        return;
+    }
+
+    c.appendChild(el("h2", null, "PIN de entrada"));
+
+    c.appendChild(el("p", "pin-nota",
+        "Introduza o PIN para abrir o organizador. Ao fim de 5 tentativas erradas, " +
+        "o ecrã bloqueia durante 30 segundos."
+    ));
+
+    const campo = campoPin("pin-entrada", "PIN");
+    c.appendChild(comRotulo("PIN", campo));
+    c.appendChild(campo);
+
+    if (estado.pinErro) {
+        c.appendChild(el("p", "pin-tentativas", estado.pinErro));
+    }
+
+    const form = el("form");
+    form.id = "form-pin";
+    form.appendChild(botaoSubmeter("Entrar", null, "entrar-pin"));
+    form.addEventListener("submit", (evento) => {
+        evento.preventDefault();
+        tentarPin(campo.value, entrarNoApp);
+    });
+    c.appendChild(form);
+
+    const esqueci = botao("Esqueci o PIN", "pin-link", () => {
+        estado.ecraPin = "reset";
+        estado.pinErro = null;
+        render();
+    }, { acao: "esqueci-pin" });
+    c.appendChild(esqueci);
+
+    app.appendChild(c);
+}
+
+function vistaPinContas() {
+    const c = cartao();
+    c.classList.add("ecra-pin");
+    c.appendChild(el("div", "pin-cadeado", "🔒"));
+    c.appendChild(el("h2", null, "Contas protegidas"));
+
+    c.appendChild(el("p", "pin-nota destaque",
+        "Esta secção guarda emails, senhas, contactos e contas. Introduza o PIN do PUKKA para ver."
+    ));
+
+    const campo = campoPin("pin-contas", "PIN");
+    c.appendChild(comRotulo("PIN", campo));
+    c.appendChild(campo);
+
+    if (estado.pinErro) {
+        c.appendChild(el("p", "pin-tentativas", estado.pinErro));
+    }
+
+    const form = el("form");
+    form.id = "form-pin-contas";
+    form.appendChild(botaoSubmeter("Desbloquear", null, "desbloquear-contas"));
+    form.addEventListener("submit", (evento) => {
+        evento.preventDefault();
+        tentarPin(campo.value, desbloquearContas);
+    });
+    c.appendChild(form);
+
+    const voltarContas = botao("Voltar ao início", "secundario", () => {
+        estado.contasDesbloqueadas = false;
+        estado.pinErro = null;
+        irPara("inicio", { grupo: null, area: null, edicao: null });
+    }, { acao: "voltar-contas" });
+    c.appendChild(voltarContas);
+
+    app.appendChild(c);
+}
+
+// ---------------------------------------------------------------------------
 // Navegacao
 // ---------------------------------------------------------------------------
 
@@ -286,17 +730,26 @@ function irPara(vista, extra) {
 
 function voltar() {
     limparAviso();
+    estado.pinErro = null;
 
     if (estado.vista === "grupos") {
-        irPara("inicio");
+        estado.contasDesbloqueadas = false;
+        irPara("inicio", { grupo: null, area: null });
     } else if (estado.vista === "areas") {
-        irPara("grupos", { grupo: null, modo: estado.modo });
+        if (estado.grupo === "contas") {
+            estado.contasDesbloqueadas = false;
+        }
+        irPara("grupos", { grupo: null, modo: estado.modo, area: null });
     } else if (estado.vista === "lista") {
         irPara("areas", { area: null, modo: estado.modo });
     } else if (estado.vista === "form") {
         irPara("lista", { edicao: null });
     } else if (estado.vista === "jogo") {
-        irPara("inicio");
+        estado.contasDesbloqueadas = false;
+        irPara("inicio", { grupo: null, area: null });
+    } else if (estado.vista === "pin-contas") {
+        estado.contasDesbloqueadas = false;
+        irPara("inicio", { grupo: null, area: null });
     }
 }
 
@@ -306,11 +759,30 @@ function voltar() {
 
 function render() {
     app.textContent = "";
-    botaoVoltar.classList.toggle("oculto", estado.vista === "inicio");
+    botaoVoltar.classList.toggle("oculto", estado.bloqueado || estado.vista === "inicio");
 
     const aviso = mostrarAviso();
     if (aviso) {
         app.appendChild(aviso);
+    }
+
+    if (estado.bloqueado) {
+        vistaPinEntrada();
+        window.scrollTo({ top: 0, behavior: "auto" });
+        return;
+    }
+
+    const areasContas = GRUPOS.contas.areas;
+
+    if (estado.vista !== "pin-contas" && !estado.contasDesbloqueadas) {
+        const expondoContas =
+            (estado.vista === "areas" && estado.grupo === "contas") ||
+            ((estado.vista === "lista" || estado.vista === "form") && areasContas.indexOf(estado.area) >= 0);
+
+        if (expondoContas) {
+            estado.vista = "pin-contas";
+            estado.pinErro = null;
+        }
     }
 
     if (estado.vista === "inicio") {
@@ -325,6 +797,8 @@ function render() {
         vistaFormulario();
     } else if (estado.vista === "jogo") {
         vistaJogo();
+    } else if (estado.vista === "pin-contas") {
+        vistaPinContas();
     }
 
     window.scrollTo({ top: 0, behavior: "auto" });
@@ -335,6 +809,9 @@ function totalRegistos() {
 }
 
 function vistaInicio() {
+    estado.contasDesbloqueadas = false;
+    estado.pinErro = null;
+
     const intro = el("div", "boas-vindas");
     intro.appendChild(el("div", "linha1", "Organizador pessoal"));
     intro.appendChild(el("div", "linha2", "dinheiro, contas e agenda num só lugar"));
@@ -400,15 +877,24 @@ function vistaGrupos() {
 
     for (const [chave, grupo] of Object.entries(GRUPOS)) {
         const quantidade = grupo.areas.reduce((soma, area) => soma + dados[area].length, 0);
+        const protegido = chave === "contas" && !estado.contasDesbloqueadas;
 
         const b = botao(null, "secundario", () => {
             limparAviso();
+
+            if (chave === "contas" && !estado.contasDesbloqueadas) {
+                estado.destinoContas = { modo: estado.modo };
+                estado.pinErro = null;
+                irPara("pin-contas", { grupo: "contas", modo: estado.modo, area: null });
+                return;
+            }
+
             irPara("areas", { grupo: chave, modo: estado.modo, area: null });
         }, { grupo: chave });
 
         b.appendChild(el("span", "simbolo", grupo.simbolo));
         b.appendChild(el("span", "rotulo", grupo.nome));
-        b.appendChild(el("span", "contagem", quantidade + " registo(s)"));
+        b.appendChild(el("span", "contagem", protegido ? "🔒 PIN necessário" : quantidade + " registo(s)"));
         lista.appendChild(b);
     }
 
@@ -1068,12 +1554,34 @@ function novoGlifo() {
     return GLIFOS[Math.floor(Math.random() * GLIFOS.length)];
 }
 
+function paletaMatriz() {
+    if (temaAtual === "vermelho") {
+        return {
+            base: "#050506",
+            rastro: "rgba(5, 5, 6, 0.16)",
+            inicio: "rgba(255, 43, 43, 0)",
+            meio: "rgba(255, 43, 43, 0.30)",
+            fim: "rgba(255, 43, 43, 0.85)",
+            glifo: "#ffd9d9",
+        };
+    }
+
+    return {
+        base: "#040805",
+        rastro: "rgba(4, 8, 5, 0.16)",
+        inicio: "rgba(57, 255, 106, 0)",
+        meio: "rgba(57, 255, 106, 0.34)",
+        fim: "rgba(57, 255, 106, 0.90)",
+        glifo: "#e2ffe9",
+    };
+}
+
 function criarColuna(x, abaixo) {
     return {
         x,
-        y: abaixo ? -Math.random() * 240 : Math.random() * (medidas.altura || 800),
-        comprimento: 50 + Math.random() * 140,
-        velocidade: 1.1 + Math.random() * 3.0,
+        y: abaixo ? -Math.random() * 260 : Math.random() * (medidas.altura || 800),
+        comprimento: 60 + Math.random() * 160,
+        velocidade: 1.6 + Math.random() * 3.8,
         glifo: novoGlifo(),
     };
 }
@@ -1090,7 +1598,7 @@ function prepararMatriz() {
 
     ctxMatriz.setTransform(densidade, 0, 0, densidade, 0, 0);
 
-    const passo = largura < 480 ? 15 : 18;
+    const passo = largura < 480 ? 12 : 14;
     const total = Math.ceil(largura / passo);
 
     medidas = { largura, altura, passo };
@@ -1099,7 +1607,7 @@ function prepararMatriz() {
         (_, indice) => criarColuna(indice * passo + passo / 2, false)
     );
 
-    ctxMatriz.fillStyle = "#050506";
+    ctxMatriz.fillStyle = paletaMatriz().base;
     ctxMatriz.fillRect(0, 0, largura, altura);
 }
 
@@ -1110,15 +1618,16 @@ function desenharMatriz(agoraMs) {
 
     animacaoMatriz = window.requestAnimationFrame(desenharMatriz);
 
-    if (agoraMs - ultimoPasso < 50) {
+    if (agoraMs - ultimoPasso < 45) {
         return;
     }
 
     ultimoPasso = agoraMs;
 
     const { largura, altura, passo } = medidas;
+    const paleta = paletaMatriz();
 
-    ctxMatriz.fillStyle = "rgba(5, 5, 6, 0.16)";
+    ctxMatriz.fillStyle = paleta.rastro;
     ctxMatriz.fillRect(0, 0, largura, altura);
 
     ctxMatriz.lineCap = "round";
@@ -1130,9 +1639,9 @@ function desenharMatriz(agoraMs) {
         const inicio = coluna.y - coluna.comprimento;
 
         const gradiente = ctxMatriz.createLinearGradient(0, inicio, 0, coluna.y);
-        gradiente.addColorStop(0, "rgba(255, 43, 43, 0)");
-        gradiente.addColorStop(0.7, "rgba(255, 43, 43, 0.30)");
-        gradiente.addColorStop(1, "rgba(255, 43, 43, 0.85)");
+        gradiente.addColorStop(0, paleta.inicio);
+        gradiente.addColorStop(0.7, paleta.meio);
+        gradiente.addColorStop(1, paleta.fim);
 
         ctxMatriz.strokeStyle = gradiente;
         ctxMatriz.lineWidth = Math.max(1.5, passo * 0.20);
@@ -1141,7 +1650,7 @@ function desenharMatriz(agoraMs) {
         ctxMatriz.lineTo(coluna.x, coluna.y);
         ctxMatriz.stroke();
 
-        ctxMatriz.fillStyle = "#ffd9d9";
+        ctxMatriz.fillStyle = paleta.glifo;
         ctxMatriz.fillText(coluna.glifo, coluna.x, coluna.y);
 
         coluna.y += coluna.velocidade;

@@ -1,7 +1,7 @@
 // Service worker do PUKKA.
 // Guarda o esqueleto da app para abrir mesmo sem internet.
 
-const CACHE = "pukka-v1";
+const CACHE = "pukka-v2";
 
 const ESSENCIAIS = [
     "./",
